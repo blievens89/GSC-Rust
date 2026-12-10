@@ -1,7 +1,7 @@
 # gsc-mcp-rs
 
 A Google Search Console [MCP](https://modelcontextprotocol.io) server in Rust. Single
-static binary — no Python, no venv, no Node. **30 tools, 3 resources, 7 prompts** covering
+static binary — no Python, no venv, no Node. **31 tools, 3 resources, 7 prompts** covering
 search analytics, SEO analysis, URL inspection, and sitemap management.
 
 ## Why Rust?
@@ -24,6 +24,13 @@ if you want to reproduce the comparison.)
 - **Search analytics** — flexible `search_analytics` queries, period comparison, date
   trends, device/country breakdowns, search appearance, landing-page queries, full
   paginated exports (`fetch_all_rows`), multi-property aggregation
+- **Generative AI and platform properties** (Search Console API update of 9 Dec 2026):
+  `ai_performance` reports clicks, impressions and CTR from AI Overviews and AI Mode (or
+  Discover's AI features) next to the overall figures, the AI share, a comparison and a
+  breakdown by page, country, device or date; `search_analytics` takes `scope=generativeAi`
+  for other cuts (data from 18 May 2026, no position and no queries). YouTube, Instagram,
+  TikTok and X profiles (`sc-creator-profile:` site URLs) work as `site_url` everywhere, and
+  `list_sites` shows their `platformProperty`
 - **SEO analysis** — quick wins (high impressions, low CTR), CTR opportunity vs expected
   CTR by position, keyword cannibalization, content decay, trending queries, new/lost
   queries, top growing pages, position distribution, branded vs non-branded performance

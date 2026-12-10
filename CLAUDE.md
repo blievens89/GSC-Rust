@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-MCP stdio server exposing Google Search Console data: 30 tools, 3 resources, 7 prompts,
+MCP stdio server exposing Google Search Console data: 31 tools, 3 resources, 7 prompts,
 OAuth 2.0 Desktop-app flow. Built on rmcp 2.2. Originated as a Rust port of a Python GSC
 MCP server, which explains the Python-compatibility notes in Gotchas below.
 
@@ -18,6 +18,15 @@ and untrusted, so absolute paths / `..` / `:` (Windows alternate data streams) /
 reserved device names are rejected lexically, containment is re-verified against
 canonicalized paths at write time (symlinks and junctions), and existing files are
 never overwritten. Keep that confinement.
+
+The 31st, `ai_performance` (added 2026-12-10, Google's 9 Dec 2026 API update), is ported from
+`~/projects/gsc-mcp-ts` (commit d21b3ae): same name, arguments, output keys, notes and request
+count (6 with a comparison, 3 without). The same change added `scope` to `search_analytics`
+(`overall` default, output unchanged; `generativeAi` defaults the dimension to page, drops
+`position` and adds `scope` and `note`) and accepts platform properties
+(`sc-creator-profile:tiktok.com/user/xyz`) in `validate_site_url`; `list_sites` passes Google's
+`platformProperty` through untouched (it returns the raw `siteEntry` JSON). Keep names and
+arguments identical between the two servers.
 
 ## Commands
 
@@ -78,6 +87,17 @@ is not on PATH.
   round-trips unknown fields (`extra` flatten) so google-auth extras like `rapt_token` survive.
 - **Body-read failures retry** — a network error while reading a successful response body
   must re-enter the retry loop, never become an empty (and cached) result.
+- **scope generativeAi** (checked 2026-12-10 against Google's announcement and the API
+  reference): `overall` (default) or `generativeAi` (AI Overviews and AI Mode in Search, the AI
+  features in Discover); `generativeAi` needs search type web, webMultimodal or discover, has
+  data from 18 May 2026, returns no `position` (`format_row` reads it as 0) and has no
+  query-level data. `check_generative_ai_scope` refuses the rest before a request goes out;
+  which other dimensions Google accepts is not documented. `build_sa_request` sends `scope`
+  only when it is `generativeAi`, so every other request body is byte-identical. Tested with
+  stubs only: no request with `scope` has reached Google from this server.
+- **`ai_performance_with` takes a fetch closure** (like `fetch_all_rows_with`) so the report is
+  unit-tested without a Google client. Comparison modes (`comparison_period`, year on year =
+  364 days back) and the 16-month `retention_check` are ported from the TS `periods.ts`.
 - **rmcp macro order**: `#[tool_router]`/`#[prompt_router]` on separate impl blocks;
   `#[tool_handler] #[prompt_handler]` stacked on the `ServerHandler` impl, which also
   hand-implements resources and `get_info` (the macros skip methods that already exist).

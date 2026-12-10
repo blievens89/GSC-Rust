@@ -1,5 +1,6 @@
-//! The MCP server surface: 30 tools, 3 resources, and 7 prompts, matching the
-//! Python server's contract. Tools never raise to the client — failures come back
+//! The MCP server surface: 31 tools, 3 resources, and 7 prompts. The first 29 tools match
+//! the Python server's contract; `export_search_analytics` and `ai_performance` are Rust-only.
+//! Tools never raise to the client — failures come back
 //! as `{"error": ..., "message": ...}` dicts (see `crate::error`).
 
 use std::collections::HashMap;
@@ -18,14 +19,18 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use chrono::NaiveDate;
+
 use crate::analytics::{
-    aggregate_period, compare_periods_by_dimension, contains_filter, drop_incomplete_rows,
-    execute_search_analytics, expected_ctr, fetch_all_rows, fetch_all_rows_concurrent,
-    filename_fragment, getf, num, re2_escape, resolve_comparison_periods, resolve_dates, round_to,
-    rows_to_csv, single_filter, sort_maps_by, sort_maps_by_str, top_by_dimension, validate_date,
-    validate_site_url, AppState, DimensionFilterGroup, JsonMap, SaQuery, CTR_PRECISION,
-    DEFAULT_WINDOW_DAYS, FRESH_DATA_LAG_DAYS, MAX_PAGINATED_ROWS, MAX_ROW_LIMIT,
-    POSITION_BUCKETS, POSITION_PRECISION, QUICK_WIN_TARGET_CTR,
+    aggregate_period, change_pct, compare_periods_by_dimension, comparison_label,
+    comparison_period, contains_filter, drop_incomplete_rows, execute_search_analytics,
+    expected_ctr, fetch_all_rows, fetch_all_rows_concurrent, filename_fragment,
+    generative_ai_note, getf, num, opt_num, re2_escape, resolve_comparison_periods, resolve_dates,
+    retention_check, round_to, rows_to_csv, share_pct, single_filter, sort_maps_by,
+    sort_maps_by_str, top_by_dimension, validate_date, validate_site_url, AppState,
+    DimensionFilterGroup, JsonMap, Row, SaQuery, COMPARISON_MODES, CTR_PRECISION,
+    DEFAULT_WINDOW_DAYS, FRESH_DATA_LAG_DAYS, GENERATIVE_AI_SEARCH_TYPES, GENERATIVE_AI_START,
+    MAX_PAGINATED_ROWS, MAX_ROW_LIMIT, POSITION_BUCKETS, POSITION_PRECISION, QUICK_WIN_TARGET_CTR,
 };
 use crate::error::GscError;
 use crate::prompts;
@@ -178,6 +183,18 @@ fn d_web() -> String {
 fn d_auto() -> String {
     "auto".to_string()
 }
+fn d_overall() -> String {
+    "overall".to_string()
+}
+fn d_page() -> String {
+    "page".to_string()
+}
+fn d_previous_period() -> String {
+    "previous_period".to_string()
+}
+fn d_limit_25() -> u64 {
+    25
+}
 fn d_clicks() -> String {
     "clicks".to_string()
 }
@@ -234,7 +251,7 @@ fn d_max_position() -> f64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchAnalyticsParams {
-    /// The Search Console property URL (e.g. "https://example.com/" or "sc-domain:example.com")
+    /// The Search Console property URL (e.g. "https://example.com/" or "sc-domain:example.com"; a platform property looks like "sc-creator-profile:tiktok.com/user/xyz")
     pub site_url: String,
     /// Start date in YYYY-MM-DD format (defaults to 28 days ago)
     #[serde(default)]
@@ -242,7 +259,7 @@ pub struct SearchAnalyticsParams {
     /// End date in YYYY-MM-DD format (defaults to 3 days ago)
     #[serde(default)]
     pub end_date: Option<String>,
-    /// Dimensions to group by. Options: query, page, country, device, date, searchAppearance (default: ["query"])
+    /// Dimensions to group by. Options: query, page, country, device, date, searchAppearance (default: ["query"]; ["page"] with scope=generativeAi)
     #[serde(default)]
     pub dimensions: Option<Vec<String>>,
     /// Filter groups, e.g. [{"filters": [{"dimension": "query", "operator": "contains", "expression": "python"}]}]
@@ -254,12 +271,15 @@ pub struct SearchAnalyticsParams {
     /// Pagination offset
     #[serde(default)]
     pub start_row: u64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
     /// auto, byProperty, or byPage
     #[serde(default = "d_auto")]
     pub aggregation_type: String,
+    /// overall (default): all results. generativeAi: clicks, impressions and CTR from generative AI features only (AI Overviews and AI Mode in Search, the AI features in Discover). generativeAi works with search_type web, webMultimodal or discover, has data from 18 May 2026, and has no average position and no query-level data (no query dimension or query filter).
+    #[serde(default = "d_overall")]
+    pub scope: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -284,7 +304,7 @@ pub struct FreshDataParams {
     /// Pagination offset
     #[serde(default)]
     pub start_row: u64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
     /// auto, byProperty, or byPage
@@ -313,7 +333,7 @@ pub struct ComparePeriodsParams {
     /// Max rows fetched per period via pagination (default: 200000)
     #[serde(default = "d_max_paginated")]
     pub max_rows: u64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -351,7 +371,7 @@ pub struct TopNParams {
     /// Sort by clicks, impressions, ctr, or position (default: clicks)
     #[serde(default = "d_clicks")]
     pub sort_by: String,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -375,7 +395,7 @@ pub struct QueryPageReportParams {
     /// Max rows (up to 25000)
     #[serde(default = "d_row_limit")]
     pub row_limit: u64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -402,7 +422,7 @@ pub struct QuickWinsParams {
     /// Max rows to return (default: 100)
     #[serde(default = "d_limit_100")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -423,7 +443,7 @@ pub struct TrendingQueriesParams {
     /// Max rows to return (default: 50)
     #[serde(default = "d_limit_50")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -441,7 +461,7 @@ pub struct ContentDecayParams {
     /// Max rows to return (default: 50)
     #[serde(default = "d_limit_50")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -462,7 +482,7 @@ pub struct CannibalizationParams {
     /// Max rows to return (default: 50)
     #[serde(default = "d_limit_50")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -480,7 +500,7 @@ pub struct DeviceBreakdownParams {
     /// Optional — filter to pages containing this string
     #[serde(default)]
     pub page_filter: Option<String>,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -498,7 +518,7 @@ pub struct CountryBreakdownParams {
     /// Max countries to return (default: 20)
     #[serde(default = "d_limit_20")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -529,7 +549,7 @@ pub struct PerformanceSummaryParams {
     /// Number of days for each period (default: 28)
     #[serde(default = "d_days_28")]
     pub days: i64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -547,7 +567,7 @@ pub struct DateTrendParams {
     /// Optional filters (same format as search_analytics)
     #[serde(default)]
     pub dimension_filter_groups: Option<Vec<DimensionFilterGroup>>,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -562,7 +582,7 @@ pub struct SearchAppearanceParams {
     /// End date YYYY-MM-DD (default: 3 days ago)
     #[serde(default)]
     pub end_date: Option<String>,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -582,7 +602,7 @@ pub struct LandingPageQueriesParams {
     /// Max queries to return (default: 50)
     #[serde(default = "d_limit_50")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -600,7 +620,7 @@ pub struct TopGrowingPagesParams {
     /// Max pages to return (default: 50)
     #[serde(default = "d_limit_50")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -618,7 +638,7 @@ pub struct NewLostQueriesParams {
     /// Max queries per category (default: 100)
     #[serde(default = "d_limit_100")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -633,7 +653,7 @@ pub struct PositionDistributionParams {
     /// End date YYYY-MM-DD (default: 3 days ago)
     #[serde(default)]
     pub end_date: Option<String>,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -650,7 +670,7 @@ pub struct BrandedPerformanceParams {
     /// End date YYYY-MM-DD (default: 3 days ago)
     #[serde(default)]
     pub end_date: Option<String>,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -674,7 +694,7 @@ pub struct FetchAllRowsParams {
     /// Safety ceiling on total rows fetched (default: 200000)
     #[serde(default = "d_max_paginated")]
     pub max_rows: u64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -698,7 +718,7 @@ pub struct ExportSearchAnalyticsParams {
     /// Safety ceiling on total rows fetched (default: 200000)
     #[serde(default = "d_max_paginated")]
     pub max_rows: u64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
     /// CSV filename or relative path, resolved inside the export directory
@@ -724,7 +744,7 @@ pub struct CtrOpportunityParams {
     /// Max rows to return (default: 50)
     #[serde(default = "d_limit_50")]
     pub limit: usize,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
 }
@@ -737,7 +757,7 @@ pub struct AggregateSitesParams {
     /// Number of days per period (default: 28)
     #[serde(default = "d_days_28")]
     pub days: i64,
-    /// web, image, video, news, discover, or googleNews
+    /// web, image, video, news, discover, googleNews, or webMultimodal (Google Lens, Circle to Search and image uploads)
     #[serde(default = "d_web")]
     pub search_type: String,
     /// Sort sites by this current-period metric — clicks or impressions (default: clicks)
@@ -745,12 +765,319 @@ pub struct AggregateSitesParams {
     pub sort_by: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AiPerformanceParams {
+    /// The Search Console property URL (e.g. "https://example.com/" or "sc-domain:example.com")
+    pub site_url: String,
+    /// Start date YYYY-MM-DD, Pacific Time (default: 28 days ago)
+    #[serde(default)]
+    pub start_date: Option<String>,
+    /// End date YYYY-MM-DD, Pacific Time (default: 3 days ago)
+    #[serde(default)]
+    pub end_date: Option<String>,
+    /// web (default: text searches), webMultimodal (Google Lens, Circle to Search and image uploads) or discover. The only search types with generative AI data.
+    #[serde(default = "d_web")]
+    pub search_type: String,
+    /// page (default), country, device or date. Discover has no device breakdown in Search Console's own report.
+    #[serde(default = "d_page")]
+    pub breakdown: String,
+    /// Rows in the breakdown, by AI clicks (default 25, at most 1000). Ignored for breakdown=date, which returns every day.
+    #[serde(default = "d_limit_25")]
+    pub limit: u64,
+    /// Earlier period to compare with (default previous_period): previous_period (same length, immediately before), week_over_week (7 days earlier; periods of 7 days or fewer), year_over_year (364 days earlier, so weekdays match), or none. Search Console keeps about 16 months, and the output says when the earlier period starts before that.
+    #[serde(default = "d_previous_period")]
+    pub compare: String,
+}
+
+/// Daily rows hold at most one row per day: 16 months of days fits easily (TS `DAILY_ROW_LIMIT`).
+const AI_DAILY_ROW_LIMIT: u64 = 5000;
+const AI_BREAKDOWNS: [&str; 4] = ["page", "country", "device", "date"];
+
+/// Clicks, impressions and CTR of a totals row (zeros when Google returned no row).
+fn ai_totals(row: Option<&Row>) -> (f64, f64, f64) {
+    let clicks = row.map_or(0.0, |r| r.clicks);
+    let impressions = row.map_or(0.0, |r| r.impressions);
+    let ctr = if impressions > 0.0 { round_to(clicks / impressions, CTR_PRECISION) } else { 0.0 };
+    (clicks, impressions, ctr)
+}
+
+/// One period of ai_performance: generative AI totals, overall totals and the AI share.
+struct AiPeriod {
+    ai: (f64, f64, f64),
+    overall: (f64, f64, f64),
+    share_clicks: Option<f64>,
+    share_impressions: Option<f64>,
+}
+
+impl AiPeriod {
+    fn insert_into(&self, m: &mut JsonMap) {
+        let t = |(c, i, r): (f64, f64, f64)| json!({"clicks": num(c), "impressions": num(i), "ctr": num(r)});
+        m.insert("generative_ai".into(), t(self.ai));
+        m.insert("overall".into(), t(self.overall));
+        m.insert(
+            "ai_share".into(),
+            json!({"clicks_pct": opt_num(self.share_clicks), "impressions_pct": opt_num(self.share_impressions)}),
+        );
+    }
+}
+
+/// Generative AI totals and overall totals for one period: two requests, run together.
+async fn ai_period<F, Fut>(fetch: &F, site_url: &str, start: &str, end: &str, search_type: &str) -> Result<AiPeriod, GscError>
+where
+    F: Fn(SaQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Row>, GscError>>,
+{
+    let q = |scope: &str| SaQuery {
+        site_url: site_url.to_string(),
+        start_date: start.to_string(),
+        end_date: end.to_string(),
+        dimensions: vec![],
+        search_type: search_type.to_string(),
+        scope: scope.to_string(),
+        ..Default::default()
+    };
+    let (ai_rows, all_rows) = tokio::join!(fetch(q("generativeAi")), fetch(q("overall")));
+    let ai = ai_totals(ai_rows?.first());
+    let overall = ai_totals(all_rows?.first());
+    Ok(AiPeriod {
+        ai,
+        overall,
+        share_clicks: share_pct(ai.0, overall.0),
+        share_impressions: share_pct(ai.1, overall.1),
+    })
+}
+
+/// The ai_performance report over any fetch function (`execute_search_analytics` in the tool,
+/// a stub in tests). 6 requests with a comparison, 3 without (5 for breakdown=date with one).
+async fn ai_performance_with<F, Fut>(fetch: F, p: &AiPerformanceParams, today: NaiveDate) -> Result<Value, GscError>
+where
+    F: Fn(SaQuery) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Row>, GscError>>,
+{
+    if !GENERATIVE_AI_SEARCH_TYPES.contains(&p.search_type.as_str()) {
+        return Err(GscError::invalid(format!(
+            "search_type must be web, webMultimodal or discover (the only search types with \
+             generative AI data), got '{}'.",
+            p.search_type
+        )));
+    }
+    if !AI_BREAKDOWNS.contains(&p.breakdown.as_str()) {
+        return Err(GscError::invalid(format!(
+            "Invalid breakdown '{}'; choose page, country, device or date.",
+            p.breakdown
+        )));
+    }
+    if !(1..=1000).contains(&p.limit) {
+        return Err(GscError::invalid(format!("limit must be between 1 and 1000, got {}.", p.limit)));
+    }
+    if p.compare != "none" && !COMPARISON_MODES.contains(&p.compare.as_str()) {
+        return Err(GscError::invalid(format!(
+            "Invalid compare '{}'; choose none, previous_period, week_over_week or year_over_year.",
+            p.compare
+        )));
+    }
+    let (start, end) = resolve_dates(p.start_date.as_deref(), p.end_date.as_deref())?;
+    if end.as_str() < GENERATIVE_AI_START {
+        return Err(GscError::invalid(format!(
+            "Generative AI data starts on {GENERATIVE_AI_START}; the period {start} to {end} is \
+             entirely before that."
+        )));
+    }
+    let mut notes: Vec<String> = vec![];
+    if start.as_str() < GENERATIVE_AI_START {
+        notes.push(format!(
+            "Generative AI data starts on {GENERATIVE_AI_START}: earlier days in this period have \
+             none, so the AI share is understated."
+        ));
+    }
+    let mut earlier = if p.compare == "none" { None } else { Some(comparison_period(&p.compare, &start, &end)?) };
+    if let Some((es, ee)) = earlier.clone() {
+        if ee.as_str() < GENERATIVE_AI_START {
+            notes.push(format!(
+                "No comparison: the earlier period ({es} to {ee}) is before generative AI data \
+                 starts on {GENERATIVE_AI_START}."
+            ));
+            earlier = None;
+        } else if es.as_str() < GENERATIVE_AI_START {
+            notes.push(format!(
+                "The earlier period starts before generative AI data does ({GENERATIVE_AI_START}), \
+                 so its AI figures are incomplete and the change is overstated."
+            ));
+        }
+    }
+
+    let by_date = p.breakdown == "date";
+    let breakdown_rows = |s: &str, e: &str, row_limit: u64| {
+        fetch(SaQuery {
+            site_url: p.site_url.clone(),
+            start_date: s.to_string(),
+            end_date: e.to_string(),
+            dimensions: vec![p.breakdown.clone()],
+            row_limit,
+            search_type: p.search_type.clone(),
+            scope: "generativeAi".to_string(),
+            ..Default::default()
+        })
+    };
+    // The earlier breakdown is fetched deeper than the limit so a row that fell out of the top
+    // still finds its match.
+    let (now, before, rows, before_rows) = tokio::join!(
+        ai_period(&fetch, &p.site_url, &start, &end, &p.search_type),
+        async {
+            match &earlier {
+                Some((es, ee)) => ai_period(&fetch, &p.site_url, es, ee, &p.search_type).await.map(Some),
+                None => Ok(None),
+            }
+        },
+        breakdown_rows(&start, &end, if by_date { AI_DAILY_ROW_LIMIT } else { p.limit }),
+        async {
+            match &earlier {
+                Some((es, ee)) if !by_date => breakdown_rows(es, ee, (p.limit * 4).min(1000)).await.map(Some),
+                _ => Ok(None),
+            }
+        },
+    );
+    let (now, before, rows, before_rows) = (now?, before?, rows?, before_rows?);
+
+    let previous_by_key: HashMap<String, &Row> = before_rows
+        .iter()
+        .flatten()
+        .map(|r| (r.keys.first().cloned().flatten().unwrap_or_default(), r))
+        .collect();
+    let mut out_rows: Vec<JsonMap> = rows
+        .iter()
+        .map(|r| {
+            let key = r.keys.first().cloned().flatten();
+            let mut m = JsonMap::new();
+            m.insert(p.breakdown.clone(), key.clone().map(Value::String).unwrap_or(Value::Null));
+            m.insert("clicks".into(), num(r.clicks));
+            m.insert("impressions".into(), num(r.impressions));
+            m.insert("ctr".into(), num(r.ctr));
+            if before_rows.is_some() {
+                // A row missing from the earlier fetch may only have been outside its row
+                // limit: null, never zero.
+                let prev = previous_by_key.get(&key.unwrap_or_default());
+                m.insert("previous_clicks".into(), opt_num(prev.map(|x| x.clicks)));
+                m.insert("previous_impressions".into(), opt_num(prev.map(|x| x.impressions)));
+                m.insert("clicks_change".into(), opt_num(prev.map(|x| r.clicks - x.clicks)));
+            }
+            m
+        })
+        .collect();
+    if by_date {
+        sort_maps_by_str(&mut out_rows, "date");
+    }
+
+    let mut result = JsonMap::new();
+    result.insert("site_url".into(), Value::String(p.site_url.clone()));
+    result.insert("search_type".into(), Value::String(p.search_type.clone()));
+    result.insert("start_date".into(), Value::String(start.clone()));
+    result.insert("end_date".into(), Value::String(end.clone()));
+    now.insert_into(&mut result);
+    if let (Some((es, ee)), Some(before)) = (&earlier, &before) {
+        let mut c = JsonMap::new();
+        c.insert("mode".into(), Value::String(p.compare.clone()));
+        c.insert("label".into(), Value::String(comparison_label(&p.compare).to_string()));
+        c.insert("start_date".into(), Value::String(es.clone()));
+        c.insert("end_date".into(), Value::String(ee.clone()));
+        before.insert_into(&mut c);
+        let share_points = match (now.share_clicks, before.share_clicks) {
+            (Some(a), Some(b)) => Some(round_to(a - b, 1)),
+            _ => None,
+        };
+        c.insert(
+            "change".into(),
+            json!({
+                "ai_clicks": num(now.ai.0 - before.ai.0),
+                "ai_clicks_pct": opt_num(change_pct(now.ai.0, before.ai.0)),
+                "ai_impressions": num(now.ai.1 - before.ai.1),
+                "ai_impressions_pct": opt_num(change_pct(now.ai.1, before.ai.1)),
+                "overall_clicks": num(now.overall.0 - before.overall.0),
+                "overall_clicks_pct": opt_num(change_pct(now.overall.0, before.overall.0)),
+                "ai_share_of_clicks_points": opt_num(share_points),
+            }),
+        );
+        if let Some(retention) = retention_check(es, ee, today) {
+            c.insert("retention".into(), retention);
+        }
+        result.insert("comparison".into(), Value::Object(c));
+    }
+    if now.ai.1 == 0.0 {
+        notes.push(
+            "No generative AI impressions in this period: Google returns no rows for a property \
+             that did not appear in AI features."
+                .into(),
+        );
+    }
+    if p.breakdown == "page" {
+        notes.push(
+            "Page rows count an impression per page, the totals per property, so the page rows \
+             can add up to more than the totals."
+                .into(),
+        );
+    }
+    if before_rows.is_some() {
+        notes.push(
+            "previous_clicks is null when the row was not among the earlier period's fetched \
+             rows: read that as not fetched, not as zero."
+                .into(),
+        );
+    }
+    notes.push(
+        "The generative AI figures are a part of the overall figures, not an addition to them. \
+         Google reports no average position and no queries for AI features."
+            .into(),
+    );
+    result.insert("breakdown".into(), Value::String(p.breakdown.clone()));
+    result.insert("row_count".into(), Value::from(out_rows.len()));
+    result.insert("rows".into(), Value::Array(out_rows.into_iter().map(Value::Object).collect()));
+    result.insert("notes".into(), json!(notes));
+    Ok(Value::Object(result))
+}
+
+/// The search_analytics result. With `generative_ai` the rows lose `position` (Google reports
+/// none for generative AI features) and `scope` plus a `note` follow `search_type`; otherwise
+/// the output is exactly what it was before scope existed.
+fn search_analytics_result(
+    site_url: &str,
+    start_date: &str,
+    end_date: &str,
+    dimensions: &[String],
+    search_type: &str,
+    generative_ai: bool,
+    rows: &[Row],
+) -> Value {
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut m = r.to_map(dimensions);
+            if generative_ai {
+                m.shift_remove("position");
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut result = JsonMap::new();
+    result.insert("site_url".into(), json!(site_url));
+    result.insert("start_date".into(), json!(start_date));
+    result.insert("end_date".into(), json!(end_date));
+    result.insert("dimensions".into(), json!(dimensions));
+    result.insert("search_type".into(), json!(search_type));
+    if generative_ai {
+        result.insert("scope".into(), json!("generativeAi"));
+        result.insert("note".into(), json!(generative_ai_note(start_date)));
+    }
+    result.insert("row_count".into(), json!(out.len()));
+    result.insert("rows".into(), Value::Array(out));
+    Value::Object(result)
+}
+
 // --- Tools ---
 
 #[tool_router]
 impl GscServer {
     #[tool(
-        description = "List all verified Google Search Console properties with permission levels."
+        description = "List all verified Google Search Console properties with permission levels. Platform properties (YouTube, Instagram, TikTok and X profiles; siteUrl starts sc-creator-profile:) carry a platformProperty with the platform and handle, and can be passed as site_url to the search analytics tools like any other property."
     )]
     async fn list_sites(&self) -> Result<CallToolResult, McpError> {
         to_result(self.state.client.list_sites().await)
@@ -765,7 +1092,10 @@ impl GscServer {
     ) -> Result<CallToolResult, McpError> {
         let state = &self.state;
         let r = async {
-            let dimensions = p.dimensions.unwrap_or_else(|| vec!["query".to_string()]);
+            let ai = p.scope == "generativeAi";
+            // The default dimension is query, which generative AI data does not have: default to page there.
+            let default_dim = if ai { "page" } else { "query" };
+            let dimensions = p.dimensions.unwrap_or_else(|| vec![default_dim.to_string()]);
             let (start_date, end_date) = resolve_dates(p.start_date.as_deref(), p.end_date.as_deref())?;
             let q = SaQuery {
                 site_url: p.site_url.clone(),
@@ -778,18 +1108,10 @@ impl GscServer {
                 search_type: p.search_type.clone(),
                 aggregation_type: p.aggregation_type,
                 data_state: None,
+                scope: p.scope.clone(),
             };
             let rows = execute_search_analytics(state, &q).await?;
-            let out: Vec<Value> = rows.iter().map(|r| Value::Object(r.to_map(&dimensions))).collect();
-            Ok(json!({
-                "site_url": p.site_url,
-                "start_date": start_date,
-                "end_date": end_date,
-                "dimensions": dimensions,
-                "search_type": p.search_type,
-                "row_count": out.len(),
-                "rows": out,
-            }))
+            Ok(search_analytics_result(&p.site_url, &start_date, &end_date, &dimensions, &p.search_type, ai, &rows))
         }
         .await;
         to_result(r)
@@ -1302,6 +1624,7 @@ impl GscServer {
                 search_type: p.search_type.clone(),
                 aggregation_type: p.aggregation_type,
                 data_state: Some("all".to_string()),
+                ..Default::default()
             };
             let rows = execute_search_analytics(state, &q).await?;
             let out: Vec<Value> = rows.iter().map(|r| Value::Object(r.to_map(&dimensions))).collect();
@@ -2053,6 +2376,19 @@ impl GscServer {
         .await;
         to_result(r)
     }
+
+    // Added 2026-12-10: Search Console API scope generativeAi, announced 9 Dec 2026.
+    #[tool(
+        description = "Generative AI search performance for one property in one call: clicks, impressions and CTR from AI Overviews and AI Mode in Google Search (or the AI features in Discover with search_type=discover), next to the overall figures and the share of clicks and impressions that came through AI features, a comparison with an earlier period, and a breakdown by page (default), country, device or date. Matches the generative AI performance reports in Search Console. Data starts 18 May 2026. Google reports no average position and no queries for AI features, so neither is available here. The AI figures are already inside the overall figures: never add them together. Works on platform properties (sc-creator-profile:...) too. Search Console data lags 2 to 3 days, dates are Pacific Time, and query-level rows leave out anonymised (rare) queries, so they add up to less than the totals."
+    )]
+    async fn ai_performance(
+        &self,
+        Parameters(p): Parameters<AiPerformanceParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let state = &self.state;
+        let fetch = |q: SaQuery| async move { execute_search_analytics(state, &q).await };
+        to_result(ai_performance_with(fetch, &p, chrono::Local::now().date_naive()).await)
+    }
 }
 
 // --- Prompt argument structs ---
@@ -2282,7 +2618,18 @@ impl ServerHandler for GscServer {
             "MCP server exposing Google Search Console data: search analytics, SEO analysis \
              (quick wins, cannibalization, CTR opportunities, trends), URL inspection, and \
              sitemap management. Property URLs are either 'https://example.com/' (trailing \
-             slash required) or 'sc-domain:example.com'."
+             slash required) or 'sc-domain:example.com'. \
+             AI Overviews, AI Mode, how much traffic comes through AI: ai_performance \
+             (generative AI clicks, impressions and CTR next to the overall figures, the AI \
+             share, a comparison, by page, country, device or date). For other cuts use \
+             search_analytics with scope=generativeAi. Data from 18 May 2026; no average \
+             position and no queries exist for AI features; the AI figures are part of the \
+             overall figures, never add them. \
+             YouTube, Instagram, TikTok and X profiles in Google Search are platform \
+             properties: list_sites shows them with a platformProperty (platform, handle) and a \
+             site_url starting 'sc-creator-profile:', which every search analytics tool \
+             accepts; data starts the day the profile was verified. URL inspection and sitemaps \
+             do not apply to them."
                 .to_string(),
         );
         info
@@ -2348,6 +2695,171 @@ impl ServerHandler for GscServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analytics::build_sa_request;
+    use std::cell::RefCell;
+
+    // --- ai_performance and scope (port of the TS tests/ai-performance.test.ts) ---
+
+    fn row(key: Option<&str>, clicks: f64, impressions: f64, ctr: f64, position: f64) -> Row {
+        Row { keys: key.map(|k| vec![Some(k.to_string())]).unwrap_or_default(), clicks, impressions, ctr, position }
+    }
+
+    /// The TS test's fake client: answers by scope, dimension and period, and records each
+    /// request body (built with the real `build_sa_request`, so the scope rules apply).
+    fn fake_rows(q: &SaQuery) -> Vec<Row> {
+        let ai = q.scope == "generativeAi";
+        let earlier = q.start_date.as_str() < "2026-11-01";
+        if q.dimensions.is_empty() {
+            return if ai {
+                vec![row(None, if earlier { 50.0 } else { 100.0 }, if earlier { 4000.0 } else { 5000.0 }, 0.02, 0.0)]
+            } else {
+                vec![row(None, 1000.0, 40_000.0, 0.025, 8.0)]
+            };
+        }
+        if q.dimensions[0] == "date" {
+            return vec![row(Some("2026-11-02"), 3.0, 90.0, 0.0333, 0.0), row(Some("2026-11-01"), 4.0, 100.0, 0.04, 0.0)];
+        }
+        if earlier {
+            vec![row(Some("https://example.com/guide"), 30.0, 2000.0, 0.015, 0.0)]
+        } else {
+            vec![
+                row(Some("https://example.com/guide"), 70.0, 3000.0, 0.0233, 0.0),
+                row(Some("https://example.com/new"), 30.0, 2500.0, 0.012, 0.0),
+            ]
+        }
+    }
+
+    fn ai_params(v: Value) -> AiPerformanceParams {
+        serde_json::from_value(v).unwrap()
+    }
+
+    async fn run_ai(v: Value) -> (Result<Value, GscError>, Vec<Value>) {
+        let calls = RefCell::new(vec![]);
+        let fetch = |q: SaQuery| {
+            let body = build_sa_request(&q);
+            if let Ok(b) = &body {
+                calls.borrow_mut().push(b.clone());
+            }
+            async move { body.map(|_| fake_rows(&q)) }
+        };
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let out = ai_performance_with(fetch, &ai_params(v), today).await;
+        (out, calls.into_inner())
+    }
+
+    #[test]
+    fn ai_performance_is_registered_and_the_server_has_31_tools() {
+        let router = GscServer::tool_router();
+        let tools = router.list_all();
+        assert_eq!(tools.len(), 31);
+        let ai = router.get("ai_performance").expect("ai_performance registered");
+        let props: Vec<&String> = ai.input_schema.get("properties").unwrap().as_object().unwrap().keys().collect();
+        let mut props: Vec<&str> = props.into_iter().map(String::as_str).collect();
+        props.sort();
+        assert_eq!(props, ["breakdown", "compare", "end_date", "limit", "search_type", "site_url", "start_date"]);
+        // the write tools are untouched
+        assert!(router.has_route("submit_sitemap") && router.has_route("delete_sitemap"));
+        let sa = router.get("search_analytics").unwrap();
+        assert!(sa.input_schema.get("properties").unwrap().get("scope").is_some());
+    }
+
+    #[tokio::test]
+    async fn ai_performance_totals_share_comparison_and_rows_in_six_requests() {
+        let (out, calls) = run_ai(json!({"site_url": "sc-domain:example.com", "start_date": "2026-11-01", "end_date": "2026-11-28"})).await;
+        let out = out.unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls.iter().filter(|b| b.get("scope").is_some()).count(), 4);
+        assert_eq!(out["generative_ai"], json!({"clicks": 100, "impressions": 5000, "ctr": 0.02}));
+        assert_eq!(out["overall"], json!({"clicks": 1000, "impressions": 40000, "ctr": 0.025}));
+        assert_eq!(out["ai_share"], json!({"clicks_pct": 10, "impressions_pct": 12.5}));
+        let c = &out["comparison"];
+        assert_eq!(c["mode"], "previous_period");
+        assert_eq!(c["start_date"], "2026-10-04");
+        assert_eq!(c["end_date"], "2026-10-31");
+        assert_eq!(c["ai_share"]["clicks_pct"], json!(5));
+        assert_eq!(c["change"]["ai_clicks"], json!(50));
+        assert_eq!(c["change"]["ai_clicks_pct"], json!(100));
+        assert_eq!(c["change"]["overall_clicks"], json!(0));
+        assert_eq!(c["change"]["ai_share_of_clicks_points"], json!(5));
+        assert!(c.get("retention").is_none());
+        assert_eq!(
+            out["rows"],
+            json!([
+                {"page": "https://example.com/guide", "clicks": 70, "impressions": 3000, "ctr": 0.0233, "previous_clicks": 30, "previous_impressions": 2000, "clicks_change": 40},
+                {"page": "https://example.com/new", "clicks": 30, "impressions": 2500, "ctr": 0.012, "previous_clicks": null, "previous_impressions": null, "clicks_change": null},
+            ])
+        );
+        // same output keys, in the same order, as the TS tool
+        let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["site_url", "search_type", "start_date", "end_date", "generative_ai", "overall", "ai_share", "comparison", "breakdown", "row_count", "rows", "notes"]
+        );
+        // the earlier breakdown is fetched deeper than the limit
+        assert!(calls.iter().any(|b| b["rowLimit"] == 100 && b["startDate"] == "2026-10-04"));
+    }
+
+    #[tokio::test]
+    async fn ai_performance_without_comparison_takes_three_requests_and_sorts_dates() {
+        let (out, calls) = run_ai(json!({"site_url": "sc-domain:example.com", "start_date": "2026-11-01", "end_date": "2026-11-28", "compare": "none", "breakdown": "date"})).await;
+        let out = out.unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(out.get("comparison").is_none());
+        let dates: Vec<&str> = out["rows"].as_array().unwrap().iter().map(|r| r["date"].as_str().unwrap()).collect();
+        assert_eq!(dates, ["2026-11-01", "2026-11-02"]);
+        assert!(out["rows"][0].get("previous_clicks").is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_performance_drops_an_early_comparison_and_refuses_a_period_before_the_data() {
+        let (out, calls) = run_ai(json!({"site_url": "sc-domain:example.com", "start_date": "2026-05-18", "end_date": "2026-06-14"})).await;
+        let out = out.unwrap();
+        assert!(out.get("comparison").is_none());
+        assert_eq!(calls.len(), 3);
+        let notes: Vec<&str> = out["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        assert!(notes.join(" ").contains("No comparison"));
+        let (err, calls) = run_ai(json!({"site_url": "sc-domain:example.com", "start_date": "2026-04-01", "end_date": "2026-04-28"})).await;
+        assert!(err.unwrap_err().message().contains("starts on 2026-05-18"));
+        assert!(calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ai_performance_rejects_bad_arguments_before_any_request() {
+        for bad in [
+            json!({"site_url": "sc-domain:example.com", "search_type": "image"}),
+            json!({"site_url": "sc-domain:example.com", "breakdown": "query"}),
+            json!({"site_url": "sc-domain:example.com", "limit": 0}),
+            json!({"site_url": "sc-domain:example.com", "limit": 1001}),
+            json!({"site_url": "sc-domain:example.com", "compare": "month_over_month"}),
+        ] {
+            let (out, calls) = run_ai(bad.clone()).await;
+            assert!(matches!(out, Err(GscError::InvalidInput(_))), "should reject {bad}");
+            assert!(calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn search_analytics_default_output_is_unchanged() {
+        let dims = vec!["page".to_string()];
+        let rows = [row(Some("https://example.com/guide"), 30.0, 2000.0, 0.015, 4.2)];
+        let out = search_analytics_result("sc-domain:example.com", "2026-11-01", "2026-11-28", &dims, "web", false, &rows);
+        let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["site_url", "start_date", "end_date", "dimensions", "search_type", "row_count", "rows"]);
+        assert_eq!(out["rows"][0]["position"], json!(4.2));
+    }
+
+    #[test]
+    fn search_analytics_generative_ai_drops_position_and_explains_the_data() {
+        let dims = vec!["page".to_string()];
+        let rows = [row(Some("https://example.com/guide"), 30.0, 2000.0, 0.015, 0.0)];
+        let out = search_analytics_result("sc-domain:example.com", "2026-05-01", "2026-11-28", &dims, "web", true, &rows);
+        assert_eq!(out["scope"], "generativeAi");
+        assert_eq!(out["rows"][0], json!({"page": "https://example.com/guide", "clicks": 30, "impressions": 2000, "ctr": 0.015}));
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("never add the two together") && note.contains("starts on 2026-05-18"));
+        let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["site_url", "start_date", "end_date", "dimensions", "search_type", "scope", "note", "row_count", "rows"]);
+    }
 
     #[test]
     fn export_rel_path_accepts_plain_csv_paths() {
