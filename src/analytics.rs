@@ -37,6 +37,23 @@ pub const RESPONSE_CACHE_MAX: usize = 256; // max distinct cached responses (LRU
 
 pub const VALID_SORT_FIELDS: [&str; 4] = ["clicks", "impressions", "ctr", "position"];
 
+/// First day the API has generative AI data (`scope: "generativeAi"`), per the API reference.
+pub const GENERATIVE_AI_START: &str = "2026-05-18";
+/// Search types `scope: "generativeAi"` is allowed with.
+pub const GENERATIVE_AI_SEARCH_TYPES: [&str; 3] = ["web", "webMultimodal", "discover"];
+/// The two values of the request field `scope`: `overall` (default, includes AI) or `generativeAi`.
+pub const SCOPES: [&str; 2] = ["overall", "generativeAi"];
+/// siteUrl prefix of a platform property (YouTube, Instagram, TikTok, X).
+pub const PLATFORM_PROPERTY_PREFIX: &str = "sc-creator-profile:";
+
+/// Comparison modes for the earlier period (TS `src/core/periods.ts`).
+pub const COMPARISON_MODES: [&str; 3] = ["previous_period", "week_over_week", "year_over_year"];
+pub const WOW_SHIFT_DAYS: i64 = 7;
+/// Year on year moves a period back 364 days, not a calendar year, so weekdays line up.
+pub const YOY_SHIFT_DAYS: i64 = 364;
+/// Search Console's retention, in months.
+pub const RETENTION_MONTHS: u32 = 16;
+
 /// Bounds are contiguous (each high == the next low) so every average position — which
 /// is almost always fractional — lands in exactly one bucket; the first match wins so the
 /// shared integer boundary (e.g. 10.0) is not double-counted. Lower bound 0 captures
@@ -146,12 +163,23 @@ pub fn validate_site_url(site_url: &str) -> Result<String, GscError> {
         }
         return Ok(s.to_string());
     }
+    if let Some(profile) = s.strip_prefix(PLATFORM_PROPERTY_PREFIX) {
+        // A platform property, e.g. sc-creator-profile:tiktok.com/user/xyz. Passed through as Google lists it.
+        if profile.is_empty() || !profile.contains('.') {
+            return Err(GscError::invalid(format!(
+                "Invalid platform property '{site_url}'; expected something like \
+                 'sc-creator-profile:tiktok.com/user/xyz' (copy it from list_sites)."
+            )));
+        }
+        return Ok(s.to_string());
+    }
     if s.starts_with("http://") || s.starts_with("https://") {
         return Ok(if s.ends_with('/') { s.to_string() } else { format!("{s}/") });
     }
     Err(GscError::invalid(format!(
         "Invalid site_url '{site_url}'. Use a URL-prefix property like 'https://example.com/' \
-         (with trailing slash) or a domain property like 'sc-domain:example.com'."
+         (with trailing slash), a domain property like 'sc-domain:example.com', or a platform \
+         property like 'sc-creator-profile:tiktok.com/user/xyz' (copy it from list_sites)."
     )))
 }
 
@@ -212,6 +240,126 @@ pub fn resolve_comparison_periods(days: i64) -> Result<(String, String, String, 
     let period1_end = fmt(end - Duration::days(days));
     let period1_start = fmt(end - Duration::days(2 * days - 1));
     Ok((period1_start, period1_end, period2_start, period2_end))
+}
+
+// --- Comparison modes and retention (port of the TS server's `src/core/periods.ts`) ---
+
+fn parse_iso(s: &str) -> Result<NaiveDate, GscError> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| GscError::invalid(format!("date must be in YYYY-MM-DD format, got '{s}'")))
+}
+
+/// `d` moved by `days`, refusing (rather than panicking on) a date outside chrono's range.
+fn shift_date(d: NaiveDate, days: i64) -> Result<String, GscError> {
+    d.checked_add_signed(Duration::days(days))
+        .map(|x| x.format("%Y-%m-%d").to_string())
+        .ok_or_else(|| GscError::invalid("date out of range"))
+}
+
+/// Plain-English description of what the earlier period is.
+pub fn comparison_label(mode: &str) -> &'static str {
+    match mode {
+        "week_over_week" => "the same days one week (7 days) earlier",
+        "year_over_year" => "the same weekdays 52 weeks (364 days) earlier",
+        _ => "the same number of days immediately before",
+    }
+}
+
+/// The earlier period `(start, end)` for the period `start..=end` under `mode`. Errors when
+/// the mode is unknown or the two periods would overlap.
+pub fn comparison_period(mode: &str, start: &str, end: &str) -> Result<(String, String), GscError> {
+    let (s, e) = (parse_iso(start)?, parse_iso(end)?);
+    let n = (e - s).num_days() + 1;
+    match mode {
+        "previous_period" => Ok((shift_date(s, -n)?, shift_date(s, -1)?)),
+        "week_over_week" => {
+            if n > WOW_SHIFT_DAYS {
+                return Err(GscError::invalid(format!(
+                    "week_over_week moves the period back 7 days, so the period must be 7 days or \
+                     fewer (this one is {n}). Use previous_period for a longer period."
+                )));
+            }
+            Ok((shift_date(s, -WOW_SHIFT_DAYS)?, shift_date(e, -WOW_SHIFT_DAYS)?))
+        }
+        "year_over_year" => {
+            if n > YOY_SHIFT_DAYS {
+                return Err(GscError::invalid(format!(
+                    "year_over_year needs a period of {YOY_SHIFT_DAYS} days or fewer (this one is \
+                     {n}), or the two periods overlap."
+                )));
+            }
+            Ok((shift_date(s, -YOY_SHIFT_DAYS)?, shift_date(e, -YOY_SHIFT_DAYS)?))
+        }
+        other => Err(GscError::invalid(format!(
+            "Invalid comparison mode '{other}'; choose previous_period, week_over_week or year_over_year."
+        ))),
+    }
+}
+
+/// First date Search Console still has, approximately: 16 months before `today`.
+pub fn retention_start(today: NaiveDate) -> String {
+    today
+        .checked_sub_months(chrono::Months::new(RETENTION_MONTHS))
+        .unwrap_or(today)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// `None` when the earlier period is inside the retained data; otherwise the fields saying
+/// how much of it is missing (`earlier_range_cut_short`, `data_available_from`, `retention_note`).
+pub fn retention_check(earlier_start: &str, earlier_end: &str, today: NaiveDate) -> Option<Value> {
+    let from = retention_start(today);
+    if earlier_start >= from.as_str() {
+        return None;
+    }
+    let missing = if earlier_end < from.as_str() {
+        "all of it is".to_string()
+    } else {
+        let day_before = parse_iso(&from).ok().and_then(|d| shift_date(d, -1).ok()).unwrap_or_default();
+        format!("{earlier_start} to {day_before} is")
+    };
+    Some(serde_json::json!({
+        "earlier_range_cut_short": true,
+        "data_available_from": from,
+        "retention_note": format!(
+            "Search Console keeps about {RETENTION_MONTHS} months of data, so the earlier period \
+             ({earlier_start} to {earlier_end}) is cut short: {missing} missing and its totals are \
+             understated. Compare a shorter or more recent period for a like-for-like view."
+        ),
+    }))
+}
+
+// --- Generative AI helpers ---
+
+/// What a reader of generative AI rows must know; says so when the range starts before the data does.
+pub fn generative_ai_note(start_date: &str) -> String {
+    let mut note = "Generative AI features only: AI Overviews and AI Mode in Search, or the AI \
+                    features in Discover. These clicks and impressions are already inside the \
+                    overall figures, so never add the two together. Google reports no average \
+                    position and no queries for them. No rows means no generative AI impressions \
+                    in the period."
+        .to_string();
+    if start_date < GENERATIVE_AI_START {
+        note.push_str(&format!(
+            " The data starts on {GENERATIVE_AI_START}; earlier days in this range are empty, not zero."
+        ));
+    }
+    note
+}
+
+/// `part` as a percentage of `whole`, one decimal place; `None` when there is nothing to divide by.
+pub fn share_pct(part: f64, whole: f64) -> Option<f64> {
+    (whole > 0.0).then(|| round_to(part / whole * 100.0, 1))
+}
+
+/// Percentage change from `before` to `now`, one decimal place; `None` when `before` is zero.
+pub fn change_pct(now: f64, before: f64) -> Option<f64> {
+    (before > 0.0).then(|| round_to((now - before) / before * 100.0, 1))
+}
+
+/// JSON number, or null for `None`.
+pub fn opt_num(x: Option<f64>) -> Value {
+    x.map(num).unwrap_or(Value::Null)
 }
 
 // --- Query & row types ---
@@ -318,6 +466,8 @@ pub struct SaQuery {
     pub search_type: String,
     pub aggregation_type: String,
     pub data_state: Option<String>,
+    /// "overall" (default): everything. "generativeAi": generative AI features only.
+    pub scope: String,
 }
 
 impl Default for SaQuery {
@@ -333,8 +483,70 @@ impl Default for SaQuery {
             search_type: "web".to_string(),
             aggregation_type: "auto".to_string(),
             data_state: None,
+            scope: "overall".to_string(),
         }
     }
+}
+
+/// Enforce the rules for `scope: "generativeAi"` before a request goes out: web, webMultimodal
+/// or discover only, and no query-level breakdown (Google's 9 Dec 2026 announcement). Other
+/// dimensions are left to the API. An unknown scope value is refused too.
+pub fn check_generative_ai_scope(q: &SaQuery) -> Result<(), GscError> {
+    if !SCOPES.contains(&q.scope.as_str()) {
+        return Err(GscError::invalid(format!(
+            "Invalid scope '{}'; choose overall or generativeAi.",
+            q.scope
+        )));
+    }
+    if q.scope != "generativeAi" {
+        return Ok(());
+    }
+    if !GENERATIVE_AI_SEARCH_TYPES.contains(&q.search_type.as_str()) {
+        return Err(GscError::invalid(format!(
+            "scope=generativeAi is available for search_type web, webMultimodal or discover only, got '{}'.",
+            q.search_type
+        )));
+    }
+    let query_filter = q
+        .dimension_filter_groups
+        .iter()
+        .flatten()
+        .any(|g| g.filters.iter().any(|f| f.dimension == "query"));
+    if q.dimensions.iter().any(|d| d == "query") || query_filter {
+        return Err(GscError::invalid(
+            "scope=generativeAi has no query-level data: Google does not report queries for \
+             generative AI features. Group by page, country, device or date instead, and drop any \
+             query filter.",
+        ));
+    }
+    Ok(())
+}
+
+/// Build the POST body for one searchanalytics.query call, capping the row limit and dropping
+/// an empty filter list (Python truthiness: `[]` means no filters). `scope` is sent only when it
+/// is `generativeAi`, so every other request body is unchanged.
+pub fn build_sa_request(q: &SaQuery) -> Result<Value, GscError> {
+    check_generative_ai_scope(q)?;
+    let mut body = serde_json::json!({
+        "startDate": q.start_date,
+        "endDate": q.end_date,
+        "dimensions": q.dimensions,
+        "rowLimit": q.row_limit.min(MAX_ROW_LIMIT),
+        "startRow": q.start_row,
+        "type": q.search_type,
+        "aggregationType": q.aggregation_type,
+    });
+    if let Some(groups) = q.dimension_filter_groups.as_ref().filter(|g| !g.is_empty()) {
+        body["dimensionFilterGroups"] = serde_json::to_value(groups)
+            .map_err(|e| GscError::invalid(format!("bad dimension_filter_groups: {e}")))?;
+    }
+    if q.scope == "generativeAi" {
+        body["scope"] = Value::String("generativeAi".into());
+    }
+    if let Some(ds) = &q.data_state {
+        body["dataState"] = Value::String(ds.clone());
+    }
+    Ok(body)
 }
 
 // --- App state (client + response cache) ---
@@ -360,6 +572,8 @@ impl AppState {
 /// consulting the response cache) and return formatted rows.
 pub async fn execute_search_analytics(state: &AppState, q: &SaQuery) -> Result<Vec<Row>, GscError> {
     let site_url = validate_site_url(&q.site_url)?;
+    // Built first so a refused request (scope rules, bad filters) never touches the cache.
+    let body = build_sa_request(q)?;
     let capped_limit = q.row_limit.min(MAX_ROW_LIMIT);
     // Python truthiness: an empty filter list is treated as no filters at all
     // (same API request, same cache entry).
@@ -377,6 +591,7 @@ pub async fn execute_search_analytics(state: &AppState, q: &SaQuery) -> Result<V
             q.start_row,
             q.search_type,
             q.aggregation_type,
+            q.scope,
         ]))
         .unwrap_or_default();
         let mut cache = state.cache.lock().unwrap();
@@ -389,23 +604,6 @@ pub async fn execute_search_analytics(state: &AppState, q: &SaQuery) -> Result<V
     } else {
         None
     };
-
-    let mut body = serde_json::json!({
-        "startDate": q.start_date,
-        "endDate": q.end_date,
-        "dimensions": q.dimensions,
-        "rowLimit": capped_limit,
-        "startRow": q.start_row,
-        "type": q.search_type,
-        "aggregationType": q.aggregation_type,
-    });
-    if let Some(groups) = filter_groups {
-        body["dimensionFilterGroups"] = serde_json::to_value(groups)
-            .map_err(|e| GscError::invalid(format!("bad dimension_filter_groups: {e}")))?;
-    }
-    if let Some(ds) = &q.data_state {
-        body["dataState"] = Value::String(ds.clone());
-    }
 
     let response = state.client.query_search_analytics(&site_url, &body).await?;
     let rows: Vec<Row> = response
@@ -1416,6 +1614,137 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].get("query").unwrap(), "a");
         assert_eq!(excluded, 2);
+    }
+
+    // --- scope generativeAi in the request (TS tests/ai-performance.test.ts) ---
+
+    fn sa(dims: &[&str]) -> SaQuery {
+        SaQuery {
+            start_date: "2026-11-01".into(),
+            end_date: "2026-11-28".into(),
+            dimensions: dims.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scope_is_sent_only_when_generative_ai() {
+        // Byte-identical to the body built before scope existed.
+        let body = build_sa_request(&sa(&["page"])).unwrap();
+        assert_eq!(
+            serde_json::to_string(&body).unwrap(),
+            r#"{"startDate":"2026-11-01","endDate":"2026-11-28","dimensions":["page"],"rowLimit":1000,"startRow":0,"type":"web","aggregationType":"auto"}"#
+        );
+        let overall = SaQuery { scope: "overall".into(), ..sa(&["page"]) };
+        assert!(build_sa_request(&overall).unwrap().get("scope").is_none());
+        let ai = SaQuery { scope: "generativeAi".into(), ..sa(&["page"]) };
+        let body = build_sa_request(&ai).unwrap();
+        assert_eq!(body["scope"], "generativeAi");
+        assert_eq!(body["type"], "web");
+        let discover = SaQuery { scope: "generativeAi".into(), search_type: "discover".into(), ..sa(&["country"]) };
+        assert_eq!(build_sa_request(&discover).unwrap()["type"], "discover");
+        // Filters, scope and dataState keep the TS key order.
+        let full = SaQuery {
+            scope: "generativeAi".into(),
+            dimension_filter_groups: Some(vec![contains_filter("page", "/blog/")]),
+            data_state: Some("all".into()),
+            ..sa(&["page"])
+        };
+        let keys: Vec<String> = build_sa_request(&full).unwrap().as_object().unwrap().keys().cloned().collect();
+        assert_eq!(&keys[7..], ["dimensionFilterGroups", "scope", "dataState"]);
+    }
+
+    #[test]
+    fn generative_ai_scope_refuses_other_types_and_query_data() {
+        let msg = |q: SaQuery| build_sa_request(&q).unwrap_err().message();
+        let ai = |q: SaQuery| SaQuery { scope: "generativeAi".into(), ..q };
+        assert!(msg(ai(SaQuery { search_type: "image".into(), ..sa(&["page"]) }))
+            .contains("web, webMultimodal or discover"));
+        assert!(msg(ai(sa(&["query"]))).contains("no query-level data"));
+        let filtered = ai(SaQuery {
+            dimension_filter_groups: Some(vec![contains_filter("query", "x")]),
+            ..sa(&["page"])
+        });
+        assert!(check_generative_ai_scope(&filtered).unwrap_err().message().contains("no query-level data"));
+        assert!(check_generative_ai_scope(&ai(SaQuery { search_type: "webMultimodal".into(), ..sa(&["date"]) })).is_ok());
+        // overall leaves query and image alone, as before
+        assert!(check_generative_ai_scope(&SaQuery { search_type: "image".into(), ..sa(&["query"]) }).is_ok());
+        assert!(msg(SaQuery { scope: "ai".into(), ..sa(&["page"]) }).contains("Invalid scope"));
+    }
+
+    #[test]
+    fn validate_site_url_accepts_platform_properties() {
+        assert_eq!(
+            validate_site_url("sc-creator-profile:tiktok.com/user/xyz").unwrap(),
+            "sc-creator-profile:tiktok.com/user/xyz"
+        );
+        assert_eq!(
+            validate_site_url(" sc-creator-profile:youtube.com/@acme ").unwrap(),
+            "sc-creator-profile:youtube.com/@acme"
+        );
+        for value in ["sc-creator-profile:", "sc-creator-profile:nodot"] {
+            assert!(validate_site_url(value).unwrap_err().message().contains("platform property"));
+        }
+        assert!(validate_site_url("example.com").unwrap_err().message().contains("sc-creator-profile:"));
+    }
+
+    #[test]
+    fn format_row_reads_missing_position_as_zero() {
+        // Generative AI rows carry no position, as the API returns them.
+        let row = format_row(&serde_json::json!({"keys": ["https://x.com/"], "clicks": 3, "impressions": 90, "ctr": 0.0333}));
+        assert_eq!(row.position, 0.0);
+        assert_eq!(row.clicks, 3.0);
+    }
+
+    #[test]
+    fn share_and_change_percentages() {
+        assert_eq!(share_pct(100.0, 1000.0), Some(10.0));
+        assert_eq!(share_pct(5000.0, 40_000.0), Some(12.5));
+        assert_eq!(share_pct(1.0, 3.0), Some(33.3));
+        assert_eq!(share_pct(5.0, 0.0), None);
+        assert_eq!(change_pct(100.0, 50.0), Some(100.0));
+        assert_eq!(change_pct(50.0, 100.0), Some(-50.0));
+        assert_eq!(change_pct(5.0, 0.0), None);
+        assert_eq!(opt_num(None), Value::Null);
+        assert_eq!(opt_num(Some(10.0)), serde_json::json!(10));
+    }
+
+    #[test]
+    fn generative_ai_note_flags_ranges_before_the_data() {
+        let note = generative_ai_note("2026-05-01");
+        assert!(note.contains("never add the two together"));
+        assert!(note.contains("starts on 2026-05-18"));
+        assert!(!generative_ai_note("2026-05-18").contains("starts on"));
+    }
+
+    // --- comparison modes and retention (TS src/core/periods.ts) ---
+
+    #[test]
+    fn comparison_period_modes() {
+        let p = |m: &str, s: &str, e: &str| comparison_period(m, s, e).unwrap();
+        assert_eq!(p("previous_period", "2026-11-01", "2026-11-28"), ("2026-10-04".into(), "2026-10-31".into()));
+        assert_eq!(p("week_over_week", "2026-11-23", "2026-11-29"), ("2026-11-16".into(), "2026-11-22".into()));
+        // 364 days back: the same weekdays
+        assert_eq!(p("year_over_year", "2026-11-01", "2026-11-28"), ("2025-11-02".into(), "2025-11-29".into()));
+        assert!(comparison_period("week_over_week", "2026-11-01", "2026-11-08").is_err());
+        assert!(comparison_period("year_over_year", "2025-01-01", "2026-01-01").is_err());
+        assert!(comparison_period("month_over_month", "2026-11-01", "2026-11-28").is_err());
+        assert_eq!(comparison_label("year_over_year"), "the same weekdays 52 weeks (364 days) earlier");
+    }
+
+    #[test]
+    fn retention_check_flags_periods_older_than_16_months() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert_eq!(retention_start(today), "2025-08-10");
+        assert!(retention_check("2025-08-10", "2025-09-01", today).is_none());
+        let cut = retention_check("2025-08-01", "2025-09-01", today).unwrap();
+        assert_eq!(cut["earlier_range_cut_short"], true);
+        assert_eq!(cut["data_available_from"], "2025-08-10");
+        assert!(cut["retention_note"].as_str().unwrap().contains("2025-08-01 to 2025-08-09 is missing"));
+        let gone = retention_check("2025-01-01", "2025-02-01", today).unwrap();
+        assert!(gone["retention_note"].as_str().unwrap().contains("all of it is missing"));
+        // day clamped to the end of a shorter month, as the TS addMonths does
+        assert_eq!(retention_start(NaiveDate::from_ymd_opt(2026, 6, 30).unwrap()), "2025-02-28");
     }
 
     // --- regex escaping ---
